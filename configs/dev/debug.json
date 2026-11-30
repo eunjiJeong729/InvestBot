@@ -6,7 +6,8 @@
   "secrets": {
     "mysql": ".secrets/dev/debug/mysql.json",
     "broker": ".secrets/dev/debug/broker.json",
-    "aws": ".secrets/dev/debug/aws.json"
+    "aws": ".secrets/dev/debug/aws.json",
+    "band_api": ".secrets/dev/debug/band_api.json"
   },
 
   "environment": {
@@ -26,6 +27,9 @@
       "KIWOOM_APP_KEY": "app_key",
       "KIWOOM_SECRET_KEY": "app_secret",
       "KIWOOM_ACCOUNT_NO": "account_no"
+    },
+    "band_api": {
+      "BAND_API_BASE_URL": "base_url"
     }
   },
 
@@ -78,6 +82,17 @@
     "dag": {
       "market": {
         "schedule_step_minutes": 5
+      },
+      "trading": {
+        "kill_switch": false,
+        "order_mode": "dry_run",
+        "max_order_quantity": 2,
+        "fee_buffer_rate": 0.001,
+        "min_bars_required": 6,
+        "freshness_max_age_minutes": 10,
+        "reconcile_grace_minutes": 2,
+        "eod_requery_retries": 3,
+        "eod_requery_interval_sec": 1.0
       },
       "dw_migration": {
         "run_glue_registration": true,

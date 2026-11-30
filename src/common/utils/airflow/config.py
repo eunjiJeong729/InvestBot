@@ -280,6 +280,62 @@ def load_market_settings() -> MarketSettings:
     return MarketSettings(timezone=ZoneInfo(tz_name), schedule_step_minutes=step)
 
 
+@dataclass(frozen=True)
+class DagTradingSettings:
+    """``dag_trading`` 전용 설정."""
+
+    timezone: ZoneInfo
+    kill_switch: bool
+    order_mode: str  # dry_run | mock
+    fee_buffer_rate: float
+    min_bars_required: int
+    freshness_max_age_minutes: int
+    reconcile_grace_minutes: int
+    eod_requery_retries: int
+    eod_requery_interval_sec: float
+    account_no: str
+    max_order_quantity: int | None
+
+
+def load_dag_trading_settings() -> DagTradingSettings:
+    ensure_runtime_config()
+    config_path = os.environ.get("INVESTBOT_CONFIG", "").strip()
+    config = load_runtime_config(config_path) if config_path else {}
+    airflow = dict(config.get("airflow") or {})
+    airflow_env = dict(airflow.get("environment") or {})
+    section = _dag_section(config, "trading")
+
+    tz_name = str(
+        airflow_env.get("AIRFLOW__CORE__DEFAULT_TIMEZONE")
+        or os.environ.get("AIRFLOW__CORE__DEFAULT_TIMEZONE")
+        or "Asia/Seoul"
+    ).strip()
+    order_mode = str(section.get("order_mode") or "dry_run").strip()
+    if order_mode not in ("dry_run", "mock"):
+        raise ValueError("airflow.dag.trading.order_mode must be 'dry_run' or 'mock'")
+
+    raw_max_order_quantity = section.get("max_order_quantity")
+    max_order_quantity: int | None = None
+    if raw_max_order_quantity is not None:
+        max_order_quantity = int(raw_max_order_quantity)
+        if max_order_quantity <= 0:
+            raise ValueError("airflow.dag.trading.max_order_quantity must be > 0 (or omitted/null for no limit)")
+
+    return DagTradingSettings(
+        timezone=ZoneInfo(tz_name),
+        kill_switch=bool(section.get("kill_switch", False)),
+        order_mode=order_mode,
+        fee_buffer_rate=float(section.get("fee_buffer_rate", 0.001)),
+        min_bars_required=int(section.get("min_bars_required", 6)),
+        freshness_max_age_minutes=int(section.get("freshness_max_age_minutes", 10)),
+        reconcile_grace_minutes=int(section.get("reconcile_grace_minutes", 2)),
+        eod_requery_retries=int(section.get("eod_requery_retries", 3)),
+        eod_requery_interval_sec=float(section.get("eod_requery_interval_sec", 1.0)),
+        account_no=os.environ.get("KIWOOM_ACCOUNT_NO", "").strip(),
+        max_order_quantity=max_order_quantity,
+    )
+
+
 def load_target_universe() -> frozenset[str]:
     """런타임 config의 ``target_universe`` 종목 코드 집합을 반환한다."""
     ensure_runtime_config()
