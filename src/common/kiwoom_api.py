@@ -162,7 +162,10 @@ class KiwoomApi:
         )
         token = str(data.get("token") or "").strip()
         if not token:
-            raise RuntimeError(f"Kiwoom token issuance failed: {data}")
+            raise RuntimeError(
+                f"Kiwoom token issuance failed: "
+                f"return_code={data.get('return_code')} return_msg={data.get('return_msg')}"
+            )
         self._token = token
         return token
 
@@ -210,7 +213,10 @@ class KiwoomApi:
                     method, path, json_body=body, headers=req_headers
                 )
                 if data.get("return_code") not in (None, 0, "0"):
-                    raise RuntimeError(f"Kiwoom API error: {data}")
+                    raise RuntimeError(
+                        f"Kiwoom API error api_id={req_headers.get('api-id')} "
+                        f"return_code={data.get('return_code')} return_msg={data.get('return_msg')}"
+                    )
                 return data
             except HttpError as exc:
                 last_exc = exc
