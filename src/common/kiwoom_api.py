@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import random
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
+from decimal import Decimal
 from typing import Any
 
 from infra.http import HttpError, NetworkError, RestClient
@@ -16,7 +18,20 @@ _DEFAULT_MAX_RPS = 5.0
 
 TR_STOCK_LIST = "ka10099"
 TR_MINUTE_CHART = "ka10080"
+TR_BUY = "kt10000"
+TR_SELL = "kt10001"
+TR_MODIFY = "kt10002"
+TR_CANCEL = "kt10003"
+TR_UNFILLED_ORDERS = "ka10075"
+TR_FILLED_ORDERS = "ka10076"
+TR_ACCOUNT_BALANCE = "kt00018"
+TR_DEPOSIT_DETAIL = "kt00001"
 TR_TOKEN_PATH = "/oauth2/token"
+
+_ORDER_PATH = "/api/dostk/ordr"
+_ACCOUNT_PATH = "/api/dostk/acnt"
+_DEFAULT_EXCHANGE = "KRX"  # dmst_stex_tp
+_ORDER_TYPE_CODE = {"LIMIT": "0", "MARKET": "3"}  # trde_tp: 0 보통(지정가), 3 시장가
 
 
 def _tr_path(tr_code: str) -> str:
@@ -24,6 +39,15 @@ def _tr_path(tr_code: str) -> str:
         return "/api/dostk/stkinfo"
     if tr_code == TR_MINUTE_CHART:
         return "/api/dostk/chart"
+    if tr_code in (TR_BUY, TR_SELL, TR_MODIFY, TR_CANCEL):
+        return _ORDER_PATH
+    if tr_code in (
+        TR_UNFILLED_ORDERS,
+        TR_FILLED_ORDERS,
+        TR_ACCOUNT_BALANCE,
+        TR_DEPOSIT_DETAIL,
+    ):
+        return _ACCOUNT_PATH
     raise KeyError(f"Unsupported TR code: {tr_code}")
 
 
@@ -148,6 +172,91 @@ class KiwoomApi:
             seen_times.add(market_time)
             selected.append(row)
         return selected
+
+    def fetch_account_balance(self) -> list[dict[str, Any]]:
+        """kt00018 — 계좌평가잔고. 종목별 보유(``rmnd_qty``)/매매가능(``trde_able_qty``)수량."""
+        data = self._call_tr(TR_ACCOUNT_BALANCE, {"qry_tp": "1", "dmst_stex_tp": _DEFAULT_EXCHANGE})
+        rows = data.get("acnt_evlt_remn_indv_tot") or []
+        return [row for row in rows if isinstance(row, dict)]
+
+    def fetch_deposit_detail(self) -> dict[str, Any]:
+        """kt00001(추정조회) — 종목/가격 불필요.
+
+        ``100stk_ord_alow_amt``(100% 증거금, 미수 없음 주문가능금액)가 현금 매수 수량 계산에 쓰인다.
+        ``ord_alow_amt``(일반 주문가능금액, 미수 포함 가능)는 참고용.
+        """
+        return self._call_tr(TR_DEPOSIT_DETAIL, {"qry_tp": "3"})
+
+    def fetch_unfilled_orders(self, asset_code: str | None = None) -> list[dict[str, Any]]:
+        """ka10075 — 미체결. 리스트 키 ``oso``, 잔량 ``oso_qty``."""
+        body: dict[str, Any] = {
+            "all_stk_tp": "1" if asset_code else "0",
+            "trde_tp": "0",
+            "stex_tp": "0",
+        }
+        if asset_code:
+            body["stk_cd"] = asset_code
+        data = self._call_tr(TR_UNFILLED_ORDERS, body)
+        rows = data.get("oso") or []
+        return [row for row in rows if isinstance(row, dict)]
+
+    def fetch_filled_orders(self, asset_code: str | None = None) -> list[dict[str, Any]]:
+        """ka10076 — 체결. 리스트 키 ``cntr``."""
+        body: dict[str, Any] = {
+            "qry_tp": "1" if asset_code else "0",
+            "sell_tp": "0",
+            "stex_tp": "0",
+        }
+        if asset_code:
+            body["stk_cd"] = asset_code
+        data = self._call_tr(TR_FILLED_ORDERS, body)
+        rows = data.get("cntr") or []
+        return [row for row in rows if isinstance(row, dict)]
+
+    def submit_buy_order(
+        self, asset_code: str, *, quantity: int, order_type: str, price: float | None = None
+    ) -> dict[str, Any]:
+        """kt10000 — 매수. 응답 ``ord_no``는 7자리 문자열(숫자 변환 금지)."""
+        return self._submit_order(TR_BUY, asset_code, quantity=quantity, order_type=order_type, price=price)
+
+    def submit_sell_order(
+        self, asset_code: str, *, quantity: int, order_type: str, price: float | None = None
+    ) -> dict[str, Any]:
+        """kt10001 — 매도."""
+        return self._submit_order(TR_SELL, asset_code, quantity=quantity, order_type=order_type, price=price)
+
+    def _submit_order(
+        self, tr_code: str, asset_code: str, *, quantity: int, order_type: str, price: float | None
+    ) -> dict[str, Any]:
+        body = {
+            "dmst_stex_tp": _DEFAULT_EXCHANGE,
+            "stk_cd": asset_code,
+            "ord_qty": str(quantity),
+            "trde_tp": _ORDER_TYPE_CODE[order_type],
+            "ord_uv": str(int(price)) if price is not None else "",
+        }
+        return self._call_tr(tr_code, body)
+
+    def modify_order(self, *, orig_order_no: str, asset_code: str, quantity: int, price: float) -> dict[str, Any]:
+        """kt10002 — 정정. 응답에 새 ``ord_no``가 온다(원주문 행은 호출부에서 MODIFIED로 표시)."""
+        body = {
+            "dmst_stex_tp": _DEFAULT_EXCHANGE,
+            "orig_ord_no": orig_order_no,
+            "stk_cd": asset_code,
+            "mdfy_qty": str(quantity),
+            "mdfy_uv": str(int(price)),
+        }
+        return self._call_tr(TR_MODIFY, body)
+
+    def cancel_order(self, *, orig_order_no: str, asset_code: str, quantity: int = 0) -> dict[str, Any]:
+        """kt10003 — 취소. ``quantity=0``이면 잔량 전부. 새 s_trading_signal 행을 만들지 않는다."""
+        body = {
+            "dmst_stex_tp": _DEFAULT_EXCHANGE,
+            "orig_ord_no": orig_order_no,
+            "stk_cd": asset_code,
+            "cncl_qty": str(quantity),
+        }
+        return self._call_tr(TR_CANCEL, body)
 
     def _issue_token(self) -> str:
         data = self._request_json(
@@ -280,6 +389,55 @@ def _coerce_kiwoom_number(raw: Any) -> float | None:
         return float(text)
     except ValueError:
         return None
+
+
+# KRX 호가 단위
+_TICK_TABLE: tuple[tuple[int, int], ...] = (
+    (2_000, 1),
+    (5_000, 5),
+    (20_000, 10),
+    (50_000, 50),
+    (200_000, 100),
+    (500_000, 500),
+)
+_TICK_ABOVE_MAX = 1_000
+
+
+def round_down_to_tick(price: Decimal | float) -> int:
+    """주문 가격을 KRX 호가 단위로 내림한다. 주문 직전, 정정 필요 여부 판단에 쓴다."""
+    tick = _TICK_ABOVE_MAX
+    for threshold, step in _TICK_TABLE:
+        if price < threshold:
+            tick = step
+            break
+    return int(price // tick) * tick
+
+
+def generate_dry_run_order_no() -> str:
+    """``order_mode=dry_run``에서 실제 주문 없이 쓰는 가짜 주문번호.
+
+    실제 키움 주문번호(7자리 숫자 문자열)와 한눈에 구분되도록 ``DRY`` 접두어를 붙인다.
+    """
+    return f"DRY{random.randint(0, 9_999_999):07d}"
+
+
+def parse_kiwoom_int(raw: Any) -> int:
+    """계좌/주문 TR의 0-padded 숫자 문자열(예: ``'0000000100'``)을 int로 변환한다.
+
+    OHLCV 가격처럼 선행 +/-가 등락방향을 의미하는 필드와는 무관한 값(수량/금액)에 사용한다.
+    """
+    text = str(raw or "0").replace(",", "").strip()
+    if not text:
+        return 0
+    return int(float(text))
+
+
+def parse_kiwoom_amount(raw: Any) -> float:
+    """계좌/주문 TR의 0-padded 금액 문자열을 float으로 변환한다 (``parse_kiwoom_int``와 같은 성격)."""
+    text = str(raw or "0").replace(",", "").strip()
+    if not text:
+        return 0.0
+    return float(text)
 
 
 def parse_number(row: dict[str, Any], *keys: str) -> float:
