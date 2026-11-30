@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from datetime import date, datetime, time, timedelta
 
-from airflow import DAG
+from airflow import DAG, Dataset
 from airflow.operators.python import PythonOperator, ShortCircuitOperator
 from airflow.timetables.trigger import CronTriggerTimetable
 
@@ -323,6 +323,7 @@ with DAG(
     insert_s_market_ohlcv_history_task = PythonOperator(
         task_id="insert_s_market_ohlcv_history",
         python_callable=insert_s_market_ohlcv_history.run,
+        outlets=[Dataset("s_market_ohlcv_history")],  # dag_trading.py의 DatasetOrTimeSchedule 트리거
     )
 
     gate_fetch_d_market_asset_master >> fetch_d_market_asset_master_task
