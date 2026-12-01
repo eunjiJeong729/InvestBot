@@ -136,12 +136,18 @@ cp .secrets/aws.example.json .secrets/dev/debug/aws.json
 DDL은 `src/common/sql/ddl/`에 테이블당 하나씩 있습니다. 순서대로 실행합니다(`d_market_calendar`,
 `d_market_asset_master`, `s_market_ohlcv`, `s_market_ohlcv_history` — `s_market_ohlcv_history`는
 초기 파티션(`p_init`)만 가지고 있고, 날짜별 파티션은 `dag_market` 실행 중에 자동으로 추가됩니다).
+`dag_trading`의 경우 트레이딩 테이블(`s_trading_account`, `s_trading_signal`,
+`f_trading_asset_band`, `f_trading_asset_band_history`)도 추가로 실행합니다.
 
 ```bash
 mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/d_market_calendar.sql
 mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/d_market_asset_master.sql
 mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/s_market_ohlcv.sql
 mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/s_market_ohlcv_history.sql
+mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/s_trading_account.sql
+mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/s_trading_signal.sql
+mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/f_trading_asset_band.sql
+mysql -h <host> -P <port> -u <user> -p <database> < src/common/sql/ddl/f_trading_asset_band_history.sql
 ```
 
 `d_market_calendar`는 테이블만 만들어지고 비어 있습니다. 거래일 캘린더를 채워야 `dag_market`/`dag_trading`의
