@@ -13,7 +13,7 @@ gate_market_window → gate_asset_master_ready → fetch_s_market_ohlcv → inse
 | :--- | :--- |
 | `fetch_d_market_asset_master` | Kiwoom 종목 마스터 수집 → `d_market_asset_master` (TRUNCATE+INSERT) |
 | `fetch_s_market_ohlcv` | 슬롯 기준 최신 7개 5분봉 fetch → `s_market_ohlcv` (Staging & Trading master) |
-| `insert_s_market_ohlcv_history` | Staging → `s_market_ohlcv_history` UPSERT (일별 파티션) |
+| `insert_s_market_ohlcv_history` | Staging → `s_market_ohlcv_history` UPSERT (일별 파티션). 완료 시 Dataset `s_market_ohlcv_history` 갱신 → `dag_trading` 트리거 |
 
 ### Gate 정책 (KST, `logical_date` 기준)
 
@@ -72,3 +72,40 @@ upload_s_market_ohlcv_history → purge_s_market_ohlcv_history
 * E2E 테스트는 `s_market_ohlcv_history_test` 테이블에서 실행되며 실 데이터(`s_market_ohlcv_history`)는 전혀 조회/수정되지 않음.
 * ⚠️ **운영 주의사항**: `INVESTBOT_CONFIG`는 DAG import 시점에 1회 로드 및 고정되며 실 데이터 `s_market_ohlcv_history`를 바라보는 라이브 config로 기동된 Airflow에서는 이 DAG를 수동 트리거할 경우 실 데이터 파티션을 그대로 `DROP`할 수 있음.
 * 안전한 검증 절차: ① `export INVESTBOT_CONFIG=configs/dev/e2e.json` 후 Airflow를 기동 → ② `python scripts/seed_e2e_test_data.py`로 더미 데이터 생성 → ③ Airflow UI에서 `dag_dw_migration`을 수동 트리거.
+
+---
+
+## 3. `dag_trading` (주문 실행)
+
+* **스케줄**: `DatasetOrTimeSchedule` — `dag_market`의 분봉 적재 완료(Dataset `s_market_ohlcv_history`) 또는 `CronTriggerTimetable("10,15 15 * * 1-5")` (평일 15:10·15:15 KST). `max_active_runs=1`
+* **Task Workflow**:
+```text
+gate_trading_day → gate_market_window_trading → gate_kill_switch
+  → fetch_s_trading_signal → fetch_s_trading_account → choose_execution_state
+  → submit_new_buy | manage_pending_buy | setup_sell_order | manage_pending_sell | submit_eod_liquidation | log_noop
+```
+
+### Task 상세 역할
+
+| Task | 설명 |
+| :--- | :--- |
+| `fetch_s_trading_signal` | Kiwoom 미체결·체결 조회 결과를 `s_trading_signal`에 반영 |
+| `fetch_s_trading_account` | Kiwoom 잔고·예수금 조회 → `s_trading_account` (TRUNCATE+INSERT) |
+| `choose_execution_state` | 계좌·주문 상태와 실행 시각으로 다음에 실행할 Task 하나를 선택 |
+| `submit_new_buy` | 밴드 API에서 종목과 가격을 받아 신규 매수 주문 (14:30 전까지) |
+| `manage_pending_buy` | 체결되지 않은 매수 주문을 정정 또는 취소 |
+| `setup_sell_order` | 보유 종목에 매도 주문 |
+| `manage_pending_sell` | 체결되지 않은 매도 주문을 정정, 또는 취소 후 시장가 매도 |
+| `submit_eod_liquidation` | 15:10 이후 미체결 주문을 취소하고 보유 종목을 시장가로 청산 |
+| `log_noop` | 실행할 작업이 없을 때 사유만 로그에 기록 |
+
+### Gate 정책 (KST, `logical_date` 기준)
+
+| Gate | 통과 조건 | skip 사유 |
+| :--- | :--- | :--- |
+| `gate_trading_day` | 거래일 (`d_market_calendar.is_market_open`) | `not_a_trading_day`, `missing_calendar_row`, `missing_schedule_slot` |
+| `gate_market_window_trading` | 09:30~15:15 | `outside_trading_window`, `missing_schedule_slot` |
+| `gate_kill_switch` | 설정 `kill_switch=false` | `kill_switch_on` |
+
+* 밴드 계산은 별도 API에서 하며 이 DAG는 최근 시세를 보내 받은 밴드로 주문한다. 받은 밴드는 `f_trading_asset_band`(최신), `f_trading_asset_band_history`(이력)에 기록한다.
+* 15:10·15:15 시간 트리거는 `dag_market`이 실패하거나 skip된 날에도 장마감 청산이 실행되도록 하기 위함이다.

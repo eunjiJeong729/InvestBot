@@ -13,7 +13,7 @@ InvestBot은 **실시간 매매 집행의 정시성**과 **대용량 과거 시�
   * DB 메모리 및 I/O 부하를 최적화하여 트레이딩 런타임 상태 판단 및 주문 실행을 타이트하게 수행합니다.
 * **분석 영역 (Data Lakehouse Layer - AWS S3 OLAP)**:
   * 하루 1회 장 마감 후(15:45 KST) 배치 작업을 통해 pandas 기반의 **Data Quality Gate**를 거친 데이터만 이관합니다.
-  * 장기 시계열 데이터를 영구 보존하고 전략 성과 분석 및 AI 모델 학습을 위한 데이터 마트를 구축합니다.
+  * 장기 시계열 데이터를 영구 보존하고 이후 분석에 활용합니다.
 
 ---
 
@@ -21,9 +21,9 @@ InvestBot은 **실시간 매매 집행의 정시성**과 **대용량 과거 시�
 
 | 저장소 (Storage) | DB / Layer | 데이터 성격 | 주요 역할 |
 | :--- | :--- | :--- | :--- |
-| **MySQL**¹ | `trading_prod` | OLTP / Staging | 실시간 시세 수집, 30분 슬라이딩 윈도우, 트레이딩 시그널 및 체결 상태 관리 |
+| **MySQL**¹ | `trading_prod` | OLTP / Staging | 실시간 시세 수집, 30분 슬라이딩 윈도우, 계좌·주문·체결 상태 관리 |
 | **AWS S3** | `dw_trading_bronze` | OLAP (Raw Lake) | DQ Gate 검증을 통과한 원천 데이터의 일별 파티션 영구 보존 |
-| **AWS S3** | `dw_trading_gold` | OLAP (Data Mart) | 당일 체결 내역과 수집 시세 데이터를 결합한 스타 스키마 기반의 성과 분석 마트 |
+| **AWS S3** | `dw_trading_gold` | OLAP (Data Mart) | 당일 체결 내역과 수집 시세 데이터를 결합한 스타 스키마 기반의 성과 분석 마트 (예정) |
 
 ¹ RDS 대신 EC2 내부 직접 설치 방식 채택. 근거는 `engineering_decisions.md` 9번 항목 참고.
 
@@ -32,31 +32,31 @@ InvestBot은 **실시간 매매 집행의 정시성**과 **대용량 과거 시�
 
 ## 🔄 3. 데이터 생애주기 & 파이프라인 단계 (Data Lifecycle & Flow)
 ```text
-[Step 1: 수집] ──► [Step 2: 판단/분기] ──► [Step 3: 밴드 분석] ──► [Step 4: 시그널] ──► [Step 5: 실행]
- Kiwoom API        계좌 상태 API           AI 밴드 범위 연산        BUY/SELL 생성       주문 체결 UPDATE
-│                                                                                      │
-▼                                                                                      ▼
-d_market_asset_master                                                            s_trading_signal
-s_market_ohlcv
-│
-▼ (UPSERT)
-s_market_ohlcv_history (MySQL, 이관 전까지 당일 보관)
-│
-├─ (Daily 15:45 KST) ──► [Step 6: DQ Gate (pandas)] ──► dw_trading_bronze (S3 적재)
-└─ (ETL 성공 확인 후)──► [Step 7: MySQL Purge] (이관 완료한 당일 partition_date만 DROP)
+[dag_market] 평일 5분 주기
+  Kiwoom API ──► d_market_asset_master, s_market_ohlcv
+  s_market_ohlcv ──(UPSERT)──► s_market_ohlcv_history (MySQL, 이관 전까지 당일 보관)
+        │
+        ▼ Dataset 트리거 (+ 평일 15:10·15:15)
+[dag_trading]
+  Kiwoom 계좌·체결 조회 ──► s_trading_account, s_trading_signal
+  밴드 API 호출         ──► f_trading_asset_band, f_trading_asset_band_history
+  주문 제출·정정·취소    ──► s_trading_signal
+
+[dag_dw_migration] 평일 15:45 KST
+  s_market_ohlcv_history ──► DQ Gate (pandas) ──► dw_trading_bronze (S3)
+  S3 이관 확인 후 ──► MySQL 당일 partition_date DROP
 ```
 
 ### 파이프라인 단계별 세부 명세
 
-| Step | 레이어 | 주기 | 주요 작업 내용 | 대상 테이블 / API |
-| :---: | :--- | :---: | :--- | :--- |
-| **1** | 서비스 (MySQL) | 5분 | Kiwoom API 종목 마스터 및 30분 슬라이딩 윈도우(7개 5분봉) OHLCV 수집 | `d_market_asset_master`<br>`s_market_ohlcv` |
-| **2** | 서비스 (MySQL) | 5분 | 계좌 잔고/주문 가능 금액 조회 및 추가 매수 필요 여부 판단 | 계좌 API (Kiwoom REST) |
-| **3** | 서비스 (MySQL) | 5분 | [조건 A: YES] 전체 자산 AI 밴드 분석<br>[조건 B: NO] 보유 자산 밴드 범위 이탈 체크 | `f_trading_asset_band` |
-| **4** | 서비스 (MySQL) | 5분 | 조건 만족 시 매수/매도 시그널 생성 및 DB 적재 (Insert) | `s_trading_signal` |
-| **5** | 서비스 (MySQL) | 5분 | 증권사 주문 API 호출 및 주문 체결 결과 반영 (Update) | `s_trading_signal` |
-| **6** | DW (S3) | 1회/일(장마감 후) | pandas 로컬 연산을 통한 데이터 누락/중복/오류 사전 검증 (DQ Gate) | `dw_trading_bronze` |
-| **7** | 서비스 (MySQL) | 1회/일(장마감 후) | S3 이관 완료한 당일 partition_date 파티션만 MySQL DROP PARTITION (미이관 데이터는 보존) | `s_market_ohlcv_history` |
+| 단계 | DAG | 주기 | 주요 작업 | 대상 테이블 / API |
+| :--- | :--- | :---: | :--- | :--- |
+| 수집 | `dag_market` | 5분 | 종목 마스터(1회/일) 및 최근 30분(5분봉 7개) OHLCV 수집 | `d_market_asset_master`<br>`s_market_ohlcv`<br>`s_market_ohlcv_history` |
+| 상태 반영 | `dag_trading` | 분봉 적재 시 | 잔고·예수금, 미체결·체결 조회 결과 반영 | `s_trading_account`<br>`s_trading_signal` |
+| 밴드 조회 | `dag_trading` | 분봉 적재 시 | 최근 시세를 보내 밴드 API 응답 수신·기록 | 밴드 API<br>`f_trading_asset_band`<br>`f_trading_asset_band_history` |
+| 주문 실행 | `dag_trading` | 분봉 적재 시 + 15:10·15:15 | 신규 주문, 정정·취소, 장마감 청산 및 주문 상태 기록 | Kiwoom 주문 API<br>`s_trading_signal` |
+| 검증·이관 | `dag_dw_migration` | 1회/일(15:45) | pandas DQ Gate 후 S3 적재·Glue 등록 | `dw_trading_bronze` |
+| Purge | `dag_dw_migration` | 1회/일 | 이관 완료한 당일 파티션만 DROP | `s_market_ohlcv_history` |
 
 ---
 
@@ -74,7 +74,7 @@ s_market_ohlcv_history (MySQL, 이관 전까지 당일 보관)
 * **`s_` (Stage / Source - 원천 로그)**: 외부 API나 시스템 내부 이벤트에서 발생한 원천 데이터
   * *예시*: `s_market_ohlcv` (시세 Staging), `s_trading_signal` (주문 시그널)
 * **`f_` (Fact - 집계/가공 데이터)**: 비즈니스 로직 연산을 거쳐 가공된 핵심 지표 데이터
-  * *예시*: `f_trading_asset_band` (AI 밴드 분석 결과)
+  * *예시*: `f_trading_asset_band` (밴드 API 응답)
 
 #### 🔹 접미사 (Suffix): 데이터 적재 행위 및 시점 상태
 * **원형 (Overwrite/Latest)**: 별도의 접미사를 붙이지 않으며, 현재 시점의 최신 상태만 유지/갱신함을 의미합니다.
@@ -88,14 +88,21 @@ s_market_ohlcv_history (MySQL, 이관 전까지 당일 보관)
 
 * **DAG ID**: 서비스 도메인 단위로 명확하게 1:1 매핑하여 명명합니다.
   * `dag_market`: 마켓 데이터 수집 및 마스터 관리 서비스
-  * `dag_trading`: 전략 연산, 밴드 분석 및 매매 주문 집행 서비스
+  * `dag_trading`: 계좌·주문 상태 반영, 밴드 API 호출 및 주문 실행 서비스
   * `dag_dw_migration`: Data Quality Gate 검증 및 S3 이관 서비스
 * **Task ID**: `[행위]_[테이블명 또는 목적]` 형태의 소문자 snake_case를 사용합니다.
   * *예시*: `gate_market_window`, `fetch_s_market_ohlcv`, `insert_s_market_ohlcv_history`
 
+### 3) SQL 파일 네이밍 규칙
+
+* **기본**: 태스크 하나가 쿼리 하나만 쓰면 SQL 파일 이름을 Task ID와 같게 둡니다.
+  * *예시*: `extract_s_market_ohlcv_history`
+* **예외**: 태스크 하나가 여러 쿼리를 쓰거나 여러 태스크가 같은 쿼리를 함께 쓰면 `<동작>_<테이블명>_<조건>`으로 짓습니다. 조건은 필요할 때만 붙입니다.
+  * *예시*: `update_s_trading_signal_status`, `select_s_trading_account_held`
+
 ---
 
-## 🛡️ 6. 데이터 품질 검증 관문 & Purge 정책 (DQ Gate & Purge)
+## 🛡️ 5. 데이터 품질 검증 관문 & Purge 정책 (DQ Gate & Purge)
 ### 1) pandas 기반 Data Quality Gate 검증 항목
 S3 DW 적재 전 배치 파이프라인에서 다음 4가지 핵심 조건 검증을 통과해야만 DW 이관 및 MySQL Purge가 진행됩니다.
 - Null Check: asset_code, market_time, close_price 등 필수 필드 결측치 존재 여부
