@@ -1,10 +1,12 @@
 # 📈 InvestBot
 
-> **Kiwoom API 기반의 준실시간(Near-Real-Time) 마켓 데이터 수집, 트레이딩 전략 수행 및 S3 Data Lakehouse 이관을 담당하는 Airflow 기반 데이터 파이프라인입니다.**
+> **Kiwoom API 기반의 준실시간 마켓 데이터 수집, 주문 실행 및 S3 Data Lakehouse 이관을 담당하는 Airflow 기반 데이터 파이프라인입니다.**
 > 
-> 금융 API 제약과 네트워크 불확실성 환경에서도 데이터 누락 없이 자가 복구가 가능하도록 **Dynamic Sliding Window**와 **UPSERT 기반의 멱등성 파이프라인**을 설계하고 구현했습니다.
+> 증권사 API 호출 제한이나 네트워크 오류로 수집이 늦어지거나 누락되어도 다음 실행에서 누락된 구간이 자동으로 채워지도록 만들었습니다. 매번 최근 30분치를 다시 받아 덮어쓰는 방식(**Sliding Window + UPSERT**)이라 멱등성을 유지합니다.
 >
 > 테이블 네이밍 컨벤션, DAG/Task 구조, 메달리온 계층 설계까지 처음부터 직접 정의했습니다.
+
+**🔴 이 저장소는 주문 실행 구조를 보여주기 위한 개인 프로젝트이며 투자 권유나 매매 전략을 담고 있지 않습니다. 가격 기준(밴드)은 별도 비공개 API에서 계산합니다.**
 
 ---
 
@@ -13,7 +15,7 @@
 | 서비스 도메인 | 대표 DAG ID | 스케줄 주기 | 현재 상태 | 주요 역할 |
 | :--- | :--- | :--- | :---: | :--- |
 | **마켓 데이터 공급** | `dag_market` | 평일 08:00~15:55 KST (5분 슬롯) | **`완료`** | Kiwoom API 종목 마스터 갱신 및 5분봉 OHLCV 수집/이력 적재 |
-| **전략 분석 및 매매** | `dag_trading` | Event-driven | **`진행중`** | 계좌 정보 수집, AI 밴드 분석 및 매수/매도 시그널 주문 집행 |
+| **주문 실행** | `dag_trading` | 분봉 적재 완료 시(Dataset) + 평일 15:10·15:15 KST | **`완료`** | 계좌·체결 상태 반영, 밴드 API 호출, 주문 실행 및 장마감 청산 |
 | **DW 이관 (S3)** | `dag_dw_migration` | 평일 15:45 KST (장 마감 직후) | **`완료`** | pandas DQ Gate 검증 후 S3 Bronze 적재 및 Glue 파티션 등록 |
 
 👉 자세한 DAG 동작 등 세부 사항은 [docs/dags.md](docs/dags.md)를 참고하세요.
@@ -32,8 +34,8 @@ Kiwoom API
 │                               ▼ (UPSERT)
 │                          s_market_ohlcv_history (이관 전까지 당일 보관)
 │                               │
-│                               ▼ Event-Driven Trigger
-│                          [dag_trading] ──► 계좌 상태/밴드 분석/주문 집행
+│                               ▼ Dataset Trigger (+ 평일 15:10·15:15)
+│                          [dag_trading] ──► 계좌·체결 반영 / 밴드 API 호출 / 주문 실행
 │
 └─ (평일 15:45 KST)     ───► [Data Quality Gate (pandas)]               ──► dw_trading_bronze (S3)
 ```
@@ -56,10 +58,10 @@ Kiwoom API
 ├── docs/             # 설계 문서, 상세 DAG 명세 등
 ├── infra/            # HTTP, MySQL, S3 등 공통 인프라 클라이언트
 ├── src/
-│   ├── common/       # entity, config, logging, 공통 API client(Kiwoom 등) 유틸, MySQL 테이블 DDL(sql/ddl/)
+│   ├── common/       # entity, config, logging, 공통 API client(Kiwoom, 밴드 API) 유틸, MySQL 테이블 DDL(sql/ddl/)
 │   ├── market/       # [완료] dag_market 및 fetch/insert task
-│   ├── trading/      # [진행중] dag_trading 및 분석기/주문 로직
-│   └── dw_migration/ # [완료] dag_dw_migration 소스 (DAG ID: dag_dw_migration)
+│   ├── trading/      # [완료] dag_trading 및 주문 task
+│   └── dw_migration/ # [완료] dag_dw_migration
 ├── docker/           # Dockerfile, compose, entrypoint
 ├── scripts/          # 실행 헬퍼
 ├── setup.sh          # EC2 배포 (Docker 설치 + compose 기동)
@@ -82,19 +84,27 @@ Kiwoom API
 - **Result:** 정시 실행률 확보 및 과거 갭 데이터 자가 복구 구현.
 
 ### 2. 1분봉 대신 5분 집계봉 채택 및 결측 처리 기준
-- **Problem & Constraint:** 1분봉은 노이즈가 많아 후속 AI 밴드 분석 모델 성능에 불리. 저유동성 종목은
+- **Problem & Constraint:** 1분봉은 노이즈가 많아 후속 밴드 분석에 불리. 저유동성 종목은
   5분 구간 내 일부 1분봉이 존재하지 않는 경우 발생.
-- **Decision:** 1분봉을 5분 구간 단위로 집계(open/high/low/close/volume)하되, "5분 평균봉"이 아닌
-  "체결 발생분만으로 구성된 압축 구간"으로 정의해 결측 1분봉에 대한 별도 보정 없이 존재하는 값만으로 집계.
-- **Result:** 노이즈 완화로 분석 모델 입력 품질 향상, 결측으로 인한 불필요한 수집 실패/skip 없이 안정 적재.
+- **Decision:** 1분봉 5개를 묶어 5분봉 하나로 집계(open/high/low/close/volume). 거래가 없어 비어 있는
+  1분봉은 따로 채우지 않고 실제 체결된 분봉만으로 집계.
+- **Result:** 노이즈 완화로 분석 입력 품질 향상, 결측으로 인한 불필요한 수집 실패/skip 없이 안정 적재.
 
 ### 3. 서비스 확장을 고려한 모듈 분리 기준 수립
-- **Problem & Constraint:** 후속 서비스(`dag_trading`, `dag_dw_migration`) 추가를 앞두고, 재사용을
-  근거 없이 앞당겨 추상화할지 vs task별로 완전히 독립시킬지의 트레이드오프 존재.
+- **Problem & Constraint:** 후속 서비스(`dag_trading`, `dag_dw_migration`) 추가를 앞두고, 아직 쓰일지
+  모르는 코드를 미리 공통 모듈로 생성할지, task마다 따로 구현할지 결정 필요.
 - **Decision:** Task 경계는 "부분 실패 시 함께 재시도되어야 하는 범위"로, 코드 재사용은
   "실제 재사용 근거가 있는가"로 별도 기준을 세워 분리 (YAGNI 원칙).
 - **Result:** 재사용 근거가 확인된 로직만 선별적으로 공통화해 실질적 코드 중복 감소, 근거 없는 부분은
   추상화를 보류해 후속 서비스 요구사항 확정 전 잘못된 추상화를 만들었다가 되돌리는 재작업 비용 방지.
+
+### 4. 밴드 계산 로직과 주문 실행의 분리
+- **Problem & Constraint:** 매매 기준(밴드)을 계산하는 로직과 증권사 API에 맞춰 주문을 내고 관리하는 로직은
+  바뀌는 주기와 성격이 다름.
+- **Decision:** 밴드 계산은 별도 API로 분리하고, `dag_trading`은 최근 시세를 보내고 밴드를 받는
+  요청·응답 형식만 알도록 설계.
+- **Result:** 밴드 로직과 주문 실행 코드를 따로 바꿀 수 있게 되었고, 별도 API와 연동해 모의투자 계좌에서
+  밴드 호출부터 주문·체결 반영까지 한 흐름으로 확인.
 
 👉 문제 원인 및 코드 레벨의 해결 과정은 [docs/engineering_decisions.md](docs/engineering_decisions.md)에서 확인할 수 있습니다.
 
@@ -123,6 +133,7 @@ mkdir -p .secrets/dev/debug
 cp .secrets/mysql.example.json .secrets/dev/debug/mysql.json
 cp .secrets/broker.example.json .secrets/dev/debug/broker.json
 cp .secrets/aws.example.json .secrets/dev/debug/aws.json
+cp .secrets/band_api.example.json .secrets/dev/debug/band_api.json
 ```
 
 | 파일 | 용도 |
@@ -130,6 +141,7 @@ cp .secrets/aws.example.json .secrets/dev/debug/aws.json
 | `mysql.json` | MySQL 접속 정보 |
 | `broker.json` | Kiwoom API (`base_url`, `app_key`, `app_secret`, `account_no`) |
 | `aws.json` | AWS 접속 정보 (dev: moto용 더미 값 / prod: 버킷명) |
+| `band_api.json` | 밴드 API 주소 (`base_url`) |
 
 ### 3. MySQL 테이블 준비
 
@@ -182,7 +194,7 @@ export INVESTBOT_CONFIG=configs/dev/debug.json
 
 - `environment` — 공통 env 변수
 - `environment_from_secrets` — secret JSON 필드를 env로 매핑
-- `target_universe` — OHLCV 수집 대상 종목 코드
+- `target_universe` — OHLCV 수집 대상 종목 코드 (데이터 수집 범위를 정하는 설정이며 투자나 매매를 권하는 종목 목록이 아닙니다)
 - `airflow` — `AIRFLOW_HOME`, DAGs folder 등
 
 ### Airflow 로컬 실행
